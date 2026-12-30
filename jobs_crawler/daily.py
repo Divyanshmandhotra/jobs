@@ -220,7 +220,7 @@ def crawl(client, company, stats, board=None, *, processor=None):
                 row["attributes"] = {"job_seq_no": row.get("attributes", {}).get("jobSeqNo")}
     with sync_playwright() as pw:
         browser = pw.chromium.launch(headless=True, channel=os.getenv("CRAWL_CHANNEL"))
-        context = browser.new_context()
+        context = browser.new_context(locale="en-US")
         page = context.new_page()
         if cfg["adapter"] == "board":
             if cfg.get("reviewed_route"):
@@ -230,7 +230,7 @@ def crawl(client, company, stats, board=None, *, processor=None):
             else:
                 rows = cards(context.new_page(), cfg)
         def detail(row):
-            enrich(page, row, detail_config(key, cfg))
+            enrich(page, row, {**detail_config(key, cfg), "minimum_description": 100})
             if len(row.get("description_raw", "").strip()) < 100:
                 raise ValueError("Insufficient job description")
 

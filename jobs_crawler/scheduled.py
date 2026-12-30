@@ -5,7 +5,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 from . import daily, supabase_sync as db
-from .adapters.board import canonical
+from .adapters.board import NavigationError, canonical
 from .structured import structure
 
 
@@ -85,9 +85,29 @@ def ingest(client, company, cfg, rows, detail, stats, **kwargs):
         pending.clear()
         stats["phase"] = "details"
 
+    def reject(exc):
+        stats["failed"] += 1
+        # Log categories, not payloads, credentials or database URLs.
+        reason = type(exc).__name__
+        if isinstance(exc, ValueError) and str(exc) in {
+            "Description is missing or too short for ingestion", "Insufficient job description",
+            "Short description", "Ambiguous JobPosting", "Missing title or description",
+            "Missing listing title", "Expected a public HTTPS job URL",
+        }:
+            reason += ": " + str(exc)
+        if isinstance(exc, NavigationError):
+            reason += f": HTTP {exc.status}"
+        counts = stats.setdefault("detail_errors", {})
+        counts[reason] = counts.get(reason, 0) + 1
+        print(cfg["key"], "invalid detail", reason, flush=True)
+
     for raw in rows:
-        row, _ = daily.prepare(raw)
-        ids = keys(row)
+        try:
+            row, _ = daily.prepare(raw)
+            ids = keys(row)
+        except (ValueError, KeyError, TypeError) as exc:
+            reject(exc)
+            continue
         if known.intersection(ids):
             stats["skipped"] += 1
             continue
@@ -126,9 +146,17 @@ def ingest(client, company, cfg, rows, detail, stats, **kwargs):
             if c:
                 c["id"] = db._stable_uuid(source["id"], row["job_id"])
         except Exception as exc:
-            errors += 1
-            stats["failed"] += 1
-            print(cfg["key"], "invalid detail", type(exc).__name__)
+            reject(exc)
+            # Stop trying this board after explicit server throttling; preserve
+            # already collected records and defer the remaining new listings.
+            if isinstance(exc, NavigationError) and exc.status in (403, 429):
+                errors = 5
+            elif isinstance(exc, ValueError):
+                # An invalid/expired individual listing must not block all
+                # subsequent legitimate vacancies. The time budget still applies.
+                errors = 0
+            else:
+                errors += 1
             continue
         errors = 0
         known.update(ids | keys(row))
@@ -148,13 +176,22 @@ def collect(company):
             daily.crawl(client, company, stats, board, processor=ingest)
             if stats["deferred"]:
                 print(f"::warning::{board} deferred {stats['deferred']} jobs to next pass")
-            if stats["failed"]:
+            if stats["failed"] or stats["deferred"]:
                 ok = False
         except Exception as exc:
             stats["error"] = type(exc).__name__
-            stats["http"] = getattr(exc.__cause__, "code", None)
-            if str(exc).startswith("Board HTTP ") and str(exc).split()[-1].isdigit():
-                stats["http"] = int(str(exc).split()[-1])
+            http = getattr(exc, "status", None) or getattr(exc.__cause__, "code", None)
+            if http is not None:
+                stats["http"] = http
+            if stats.get("phase") == "discovery":
+                # Public-board errors are safe to classify; don't print a DB
+                # exception message that might include request credentials.
+                first_line = str(exc).splitlines()[0] if str(exc) else ""
+                prefixes = ("Unverified ", "Pagination stalled", "No fresh titled cards",
+                            "No iCIMS listings", "Scoped result set changed", "Navigation HTTP ",
+                            "Source deferred retry", "Board HTTP ", "Phenom page ")
+                if first_line.startswith(prefixes):
+                    stats["reason"] = first_line[:180]
             if str(exc) == "Career source is not active":
                 stats["reason"] = "source_disabled"
             ok = False

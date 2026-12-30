@@ -23,6 +23,12 @@ def canonical(url):
     return urlunsplit(("https", u.hostname, u.path, urlencode(query), u.fragment if "/" in u.fragment else ""))
 
 
+class NavigationError(RuntimeError):
+    def __init__(self, status, message=None):
+        self.status = status
+        super().__init__(message or f"Navigation HTTP {status}")
+
+
 def visit(page, url):
     canonical(url)
     for attempt in range(3):
@@ -37,14 +43,15 @@ def visit(page, url):
             canonical(page.url)
             if page.locator('input[type=password]:visible').count():
                 raise RuntimeError("Session renewal required")
-            return
+            return response
         status = response.status if response else 0
         if status not in (0, 408, 429, 500, 502, 503, 504) or attempt == 2:
-            raise RuntimeError(f"Navigation HTTP {status}")
+            raise NavigationError(status)
         delay = response.headers.get("retry-after", "") if response else ""
         if delay and (not delay.isdigit() or int(delay) > 60):
-            raise RuntimeError("Source deferred retry")
-        time.sleep(int(delay or 2 ** (attempt + 1)))
+            raise NavigationError(status, "Source deferred retry (Retry-After)")
+        # Back off even when a source returns Retry-After: 0.
+        time.sleep(max(int(delay or 0), 2 ** (attempt + 1)))
 
 
 # Each supported portal has its own listing, continuation and detail contract.
@@ -132,7 +139,7 @@ def postings(node):
         for item in node:
             yield from postings(item)
     elif isinstance(node, dict):
-        if node.get("@type") == "JobPosting":
+        if node.get("@type") == "JobPosting" or (isinstance(node.get("@type"), list) and "JobPosting" in node["@type"]):
             yield node
         for child in node.values():
             yield from postings(child)
@@ -164,15 +171,39 @@ def enrich(page, row, config=None):
     from playwright.sync_api import TimeoutError as BrowserTimeout
     try:
         _enrich(page, row, config)
-    except BrowserTimeout:
-        if urlsplit(row["job_url"]).hostname != "hcog.fa.em2.oraclecloud.com":
-            raise
-        # Retry a stalled Oracle SPA once in a fresh tab without stale application state.
+    except (BrowserTimeout, ValueError):
+        # A stale SPA or a description not yet rendered may resolve in a clean
+        # tab. Never retry access denials or accept an invalid detail.
         retry_page = page.context.new_page()
         try:
             _enrich(retry_page, row, config)
         finally:
             retry_page.close()
+
+
+def description_text(value):
+    from ..structured import Text
+    parser = Text()
+    parser.feed(str(value or ""))
+    parser.close()
+    return " ".join(" ".join(parser.parts).split())
+
+
+def select_description(page, fallback, minimum):
+    """Wait for the actual content, not the first attached placeholder."""
+    from playwright.sync_api import TimeoutError as BrowserTimeout
+    candidates = page.locator(fallback)
+    for attempt in range(16):
+        try:
+            texts = candidates.evaluate_all("els => els.map(el => (el.innerText || '').trim())")
+        except BrowserTimeout:
+            texts = []
+        for text in texts:
+            if len(description_text(text)) >= minimum and text.lower() not in {"description", "job description"}:
+                return text
+        if attempt < 15:
+            page.wait_for_timeout(500)
+    raise ValueError("Description is missing or too short for ingestion")
 
 
 def _enrich(page, row, config=None):
@@ -203,14 +234,14 @@ def _enrich(page, row, config=None):
             jobs.extend(postings(json.loads(script)))
         except json.JSONDecodeError:
             continue
-    if len(jobs) > 1:
+    # Some portals embed the exact same posting twice. Accept identical
+    # objects only; conflicting postings still fail closed.
+    unique = {json.dumps(job, sort_keys=True): job for job in jobs}
+    if len(unique) > 1:
         raise ValueError("Ambiguous JobPosting")
-    job = jobs[0] if jobs else {}
-    if not str(job.get("description") or "").strip():
-        description = page.locator(fallback).first.inner_text(timeout=8000).strip()
-        if len(description) < 100 or description.lower() in {"description", "job description"}:
-            raise ValueError("Description is missing or too short for ingestion")
-        job["description"] = description
+    job = next(iter(unique.values()), {})
+    if len(description_text(job.get("description"))) < config.get("minimum_description", 1):
+        job["description"] = select_description(page, fallback, max(100, config.get("minimum_description", 1)))
     job["title"] = job.get("title") or row["title"]
     locations = job.get("jobLocation") or []
     cities = []

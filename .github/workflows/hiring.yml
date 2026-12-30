@@ -5,7 +5,11 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: [.github/workflows/hiring.yml]
+    paths:
+      - '.github/workflows/hiring.yml'
+      - 'jobs_crawler/**'
+      - 'tests/**'
+      - 'requirements.txt'
 permissions:
   contents: read
 concurrency:
@@ -26,7 +30,11 @@ jobs:
       - run: pip install -q -r requirements.txt
       - name: Check routing and skip behavior on workflow edits
         if: github.event_name == 'push'
-        run: python -m unittest discover -s tests
+        env:
+          CRAWL_CHANNEL: chrome
+        run: |
+          python -m unittest discover -s tests
+          python -m tests.smoke
       - name: Daily insert-only collection
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}

@@ -1,12 +1,13 @@
 """Reviewed listing routes. Scopes differ, particularly corporate and regional boards."""
 from ..registry import SITES
+from .board import NavigationError, canonical, visit
 
 ROUTES = {
     "dekra": ("", "a.jobTitle-link", ".pagination a[title*='Next'], .pagination li.active + li a, a[rel=next]"),
     "tuv_sud": ("", "a.jobCardTitle", "button[aria-label='Go to next page']"),
     "dnv": ("", "a[href*='/job-search/']", "a.c-pagination__link[aria-label*='next' i],a.c-pagination__link:text-is('{page}')"),
     "tuv_rheinland": ("https://jobs.tuv.com/en", "li a[href*='/job/'],li a[href*='/jobs/'],li a[href*='/offer/'],li a[href*='/stellenangebot/']", "button:has-text('Load more'),a:has-text('Load more')"),
-    "kiwa": ("", "a.link-list-item__link", "button:has-text('Load more')"),
+    "kiwa": ("", "a.link-list-item__link, a[href*='/vacancy/'], a[href*='/vacancies/']", "button:has-text('Load more'),a:has-text('Load more')"),
     "cotecna": ("", "a.card-job-anchor", ""),
     "applus_idiada": ("https://careers.smartrecruiters.com/ApplusIDIADA1", "a[href*='jobs.smartrecruiters.com/ApplusIDIADA1/']", "scroll"),
     "applus_na": ("https://careers-applusna.icims.com/jobs/search?ss=1&in_iframe=1", "a.iCIMS_Anchor[href*='/jobs/'],.iCIMS_JobsTable a[href*='/jobs/']", "a[title*='Next']"),
@@ -25,12 +26,12 @@ def route(key):
 
 # Counts are extracted from the results panel text, never from global page numbers.
 TOTAL = {
-    "dekra": r"Results\s+[\d,]+\s*[-–]\s*[\d,]+\s+of\s+([\d,]+)",
+    "dekra": r"(?:Results|Ergebnisse)\s*[: ]*\s*[\d,.]+\s*[-–]\s*[\d,.]+\s+(?:of|von)\s+([\d,.]+)",
     "dnv": r"([\d,]+) jobs found",
     "tuv_sud": r"of ([\d,]+) results",
     "tuv_rheinland": r"Load more\s*\(\d+ of ([\d,]+)",
     "intertek": r"([\d,]+) open jobs",
-    "kiwa": r"Showing \d+ of ([\d,]+)",
+    "kiwa": r"Showing\s+[\d,]+(?:\s*[-–]\s*[\d,]+)?\s+of\s+([\d,]+)",
     "bureau_veritas": r"([\d,]+) jobs\b",
     "mistrasgroup": r"(?:of |showing )([\d,]+) (?:opportunities|jobs)",
     "applus": r"([\d,]+) jobs found",
@@ -73,34 +74,71 @@ def dismiss(page):
             return
 
 
+def matching_frame(page, selector, hostname, timeout_steps=40):
+    """An iCIMS board can render in either the main document or a late iframe."""
+    from urllib.parse import urlsplit
+    for _ in range(timeout_steps):
+        for frame in page.frames:
+            if urlsplit(frame.url).hostname == hostname and frame.locator(selector).count():
+                return frame
+        page.wait_for_timeout(500)
+    raise RuntimeError("No iCIMS listings in main document or career iframe")
+
+
+def card_urls(links):
+    urls = set()
+    for href in links.evaluate_all("els => els.map(a => a.href)"):
+        try:
+            urls.add(canonical(href))
+        except ValueError:
+            continue
+    return urls
+
+
+def wait_for_new_cards(page, links, previous, steps=30):
+    """Use Playwright locators for open shadow roots, frames and ordinary DOM.
+    Compare canonical identities on both sides; tracking variants are not new jobs.
+    """
+    for _ in range(steps):
+        if card_urls(links) - previous:
+            return
+        page.wait_for_timeout(500)
+    raise RuntimeError("Pagination stalled: no new canonical job URLs")
+
+
+def next_control(page, selector):
+    for control in page.locator(selector).all():
+        if control.is_visible() and control.is_enabled():
+            return control
+    return None
+
+
 def discover(page, key, report, limit=100):
     import re
     from urllib.parse import parse_qsl, urlencode, urlsplit
-    from .board import canonical
     url, selector, more = route(key)
-    response = page.goto(url, wait_until="domcontentloaded", timeout=24000)
-    report["http"] = response.status if response else 0
-    if not response or not response.ok:
-        raise RuntimeError("Board HTTP " + str(report["http"]))
-    if key == "applus_na":
-        page.wait_for_timeout(2300)
-        for frame in page.frames:
-            if frame != page.main_frame and "icims.com/jobs/" in frame.url:
-                page = frame
-                break
-    links = page.locator(selector)
-    links.first.wait_for(state="attached", timeout=14000)
-    page.wait_for_timeout(1300)
+    report["stage"] = "open_board"
+    try:
+        response = visit(page, url)
+    except NavigationError as exc:
+        report["http"] = exc.status
+        raise
+    report["http"] = response.status
     dismiss(page)
-    if key in ("tuv_sud", "mistrasgroup"):
-        page.wait_for_timeout(2300)
-        links.first.wait_for(state="attached", timeout=10000)
+    report["stage"] = "wait_for_listings"
+    if key == "applus_na":
+        page = matching_frame(page, selector, "careers-applusna.icims.com")
+    links = page.locator(selector)
+    links.first.wait_for(state="attached", timeout=25000)
+    page.wait_for_timeout(1000)
+    dismiss(page)
     body = page.locator("body").inner_text()
     match = re.search(TOTAL[key], body, flags=re.I) if key in TOTAL else None
-    expected = int(match[1].replace(",", "")) if match else None
+    expected = int(match[1].replace(",", "").replace(".", "")) if match else None
     report.update(expected=expected, pages=[], complete=False)
     seen = set()
     for index in range(limit):
+        report["stage"] = "read_cards"
         if key == "tuv_sud":
             page.wait_for_function("s=>document.querySelector(s)?.innerText.trim().length>1", arg=selector, timeout=12000)
         raw = links.evaluate_all(EXTRACT, key)
@@ -108,7 +146,10 @@ def discover(page, key, report, limit=100):
         for row in raw:
             if not row["title"] or row["title"].lower() in ("view job","apply","job title","view details"):
                 continue
-            row["job_url"] = canonical(row["job_url"])
+            try:
+                row["job_url"] = canonical(row["job_url"])
+            except ValueError:
+                continue
             if row["job_url"] not in seen:
                 new[row["job_url"]] = row
         if not new:
@@ -126,6 +167,7 @@ def discover(page, key, report, limit=100):
         if index+1 == limit:
             return
         page.wait_for_timeout(650)
+        report["stage"] = "pagination"
         if key == "applus_idiada":
             # The live status counts cards loaded so far, not total vacancies.
             # A stable footer ends the probe but never authorizes a full sync.
@@ -143,14 +185,17 @@ def discover(page, key, report, limit=100):
             u = urlsplit(url)
             params = dict(parse_qsl(u.query))
             params["pageNumber"] = str(index+1)
-            response = page.goto(u._replace(query=urlencode(params)).geturl(), wait_until="domcontentloaded", timeout=20000)
-            if not response or not response.ok:
-                raise RuntimeError("Page navigation failed")
+            try:
+                visit(page, u._replace(query=urlencode(params)).geturl())
+            except NavigationError as exc:
+                report["http"] = exc.status
+                raise
         else:
-            control = page.locator(more.format(page=index+2)).first
-            if key == "mistrasgroup" and not control.is_visible():
-                control = page.get_by_role("button", name=re.compile(r"next|load more|show more|view more", re.I)).first
-            if control.is_visible() and control.is_enabled():
+            control = next_control(page, more.format(page=index+2))
+            if key == "mistrasgroup" and control is None:
+                control = next((c for c in page.get_by_role("button", name=re.compile(r"next|load more|show more|view more", re.I)).all()
+                                if c.is_visible() and c.is_enabled()), None)
+            if control is not None:
                 dismiss(page)
                 control.click(timeout=4000)
             elif key in ("intertek", "mistrasgroup", "sgs"):
@@ -160,14 +205,7 @@ def discover(page, key, report, limit=100):
                 if key == "applus_na" and not page.locator("a[rel=next], a[aria-label*='Next' i], a[title*='Next' i]").count():
                     report["terminal"] = "regional_board_end"
                 return
-        if key == "mistrasgroup":
-            for _ in range(15):
-                page.wait_for_timeout(450)
-                if set(links.evaluate_all("els=>els.map(a=>a.href)")) - {r["job_url"] for r in raw}:
-                    break
-            continue
-        page.wait_for_function("([s,old])=>[...document.querySelectorAll(s)].some(a=>!old.includes(a.href))",
-                               arg=[selector,[r["job_url"] for r in raw]], timeout=8500)
+        wait_for_new_cards(page, links, seen)
         page.wait_for_timeout(500)
 
 
@@ -180,27 +218,49 @@ SCOPES = {
 
 
 def verified_cards(page, key, stats=None):
-    report = {}
-    rows = list(discover(page, key, report))
-    if stats is not None:
-        stats.update(expected=report.get("expected"), pages=len(report["pages"]),
-                     coverage="count_matched" if report["complete"] else "unverified")
-    if report["complete"]:
-        return rows
-    # No independent total. Require a known terminal control and the same URL
-    # set after a fresh navigation. Never use this evidence to close old jobs.
-    if rows and key in SCOPES and report.get("terminal") and report["expected"] is None:
-        repeat = {}
-        again = list(discover(page, key, repeat))
-        if (repeat.get("terminal") == report["terminal"] and repeat["expected"] is None
-                and {r["job_url"] for r in rows} == {r["job_url"] for r in again}):
+    from playwright.sync_api import TimeoutError as BrowserTimeout
+    for attempt in range(2):
+        report = {}
+        try:
+            rows = list(discover(page, key, report))
+            if report["complete"]:
+                coverage = "count_matched"
+            elif rows and key in SCOPES and report.get("terminal") and report["expected"] is None:
+                repeat = {}
+                again = list(discover(page, key, repeat))
+                if (repeat.get("terminal") == report["terminal"] and repeat["expected"] is None
+                        and {r["job_url"] for r in rows} == {r["job_url"] for r in again}):
+                    coverage = "scoped"
+                else:
+                    raise RuntimeError("Scoped result set changed")
+            else:
+                raise RuntimeError(f"Unverified {key} results: {len(rows)} of {report.get('expected')}")
+        except (BrowserTimeout, RuntimeError) as exc:
             if stats is not None:
-                stats.update(coverage="scoped", terminal=report["terminal"])
-            return rows
-    raise RuntimeError(f"Unverified {key} results: {len(rows)} of {report.get('expected')}")
+                stats.update(http=getattr(exc, "status", report.get("http")),
+                             expected=report.get("expected"), pages=len(report.get("pages", [])),
+                             coverage="unverified", discovery_stage=report.get("stage"))
+            # Do not retry denial/rate-limit responses already handled by visit.
+            if isinstance(exc, NavigationError) or attempt or not isinstance(exc, BrowserTimeout) and not (
+                str(exc).startswith(("Pagination stalled", "No fresh titled cards", "No iCIMS listings", "Unverified"))
+            ):
+                raise
+            if stats is not None:
+                stats["discovery_retries"] = attempt + 1
+            page.wait_for_timeout(2000)
+            continue
+        if stats is not None:
+            stats.update(expected=report.get("expected"), pages=len(report["pages"]), coverage=coverage)
+            if "http" in stats:
+                stats["http"] = report.get("http")
+            if coverage == "scoped":
+                stats["terminal"] = report["terminal"]
+        return rows
 
 
 DETAILS = {
+    "bureau_veritas": "[itemprop=description], .job-description, .job-description-content, [data-ph-at-id=jobdescription-text]",
+    "tuv_rheinland": "[itemprop=description], .job-description, .jobdescription, .job-description-content, [class*=jobDescription]",
     "sgs": "[itemprop=description],#st-jobDescription,.job-description",
     "cotecna": ".main-carrer-detail-section .content-wysiwig-wrap, .main-carrer-detail-section",
     "kiwa": "main article, main .rich-text, main .text-block, .vacancy-detail, .vacancy-description, [class*=vacancy-detail]",
